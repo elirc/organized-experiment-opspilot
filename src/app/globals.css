@@ -1,0 +1,19 @@
+@import "tailwindcss";
+
+:root {
+  --color-page: #f4f6f1;
+  --color-ink: #0f172a;
+}
+
+body {
+  background:
+    radial-gradient(circle at top left, rgba(13, 148, 136, 0.12), transparent 28%),
+    radial-gradient(circle at top right, rgba(244, 114, 182, 0.12), transparent 24%),
+    linear-gradient(180deg, #fcfcf8 0%, #f4f6f1 100%);
+  color: var(--color-ink);
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}

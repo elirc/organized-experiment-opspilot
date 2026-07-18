@@ -1,0 +1,246 @@
+/// This schema defines the operational data model for billing, onboarding,
+/// auth sessions, audit logging, and internal background jobs. It is used by
+/// `src/lib/db.ts`, repository modules in `src/repositories/*`, and the seed
+/// script in `prisma/seed.ts`.
+///
+/// A junior engineer often forgets to model enum-based lifecycle states and
+/// then ends up scattering magic strings across services.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum AppRole {
+  PLATFORM_ADMIN
+  BILLING_MANAGER
+  BILLING_ANALYST
+  HR_MANAGER
+  IT_SUPPORT
+  EMPLOYEE
+}
+
+enum AccountState {
+  ACTIVE
+  DELINQUENT
+  SUSPENDED
+  CANCELED
+}
+
+enum SubscriptionStatus {
+  DRAFT
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELED
+}
+
+enum InvoiceStatus {
+  DRAFT
+  OPEN
+  PAID
+  VOID
+}
+
+enum OnboardingStage {
+  PREBOARDING
+  ORIENTATION
+  ENABLED
+  BLOCKED
+}
+
+enum TaskStatus {
+  NOT_STARTED
+  IN_PROGRESS
+  COMPLETED
+  BLOCKED
+}
+
+enum EquipmentRequestStatus {
+  REQUESTED
+  APPROVED
+  FULFILLED
+  REJECTED
+}
+
+enum JobStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  FAILED
+}
+
+enum JobType {
+  SEND_WELCOME_EMAIL
+  PROVISION_EQUIPMENT
+  GENERATE_USAGE_REPORT
+}
+
+model User {
+  id              String            @id @default(cuid())
+  email           String            @unique
+  fullName        String
+  passwordHash    String
+  role            AppRole
+  employeeProfile EmployeeProfile?
+  sessions        Session[]
+  auditLogs       AuditLog[]        @relation("AuditActor")
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  /// ⚠️ SENIOR NOTE: session expiry belongs in durable storage so revocation and
+  /// timeout rules do not depend on trusting client-side timestamps.
+  expiresAt    DateTime
+  createdAt    DateTime @default(now())
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model Account {
+  id            String         @id @default(cuid())
+  name          String
+  state         AccountState
+  billingEmail  String
+  planId        String?
+  activePlan    BillingPlan?   @relation(fields: [planId], references: [id])
+  subscriptions Subscription[]
+  usageRecords  UsageRecord[]
+  invoices      Invoice[]
+  discounts     Discount[]
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+}
+
+model BillingPlan {
+  id                 String         @id @default(cuid())
+  code               String         @unique
+  name               String
+  basePriceCents     Int
+  includedSeats      Int
+  includedUsageUnits Int
+  subscriptions      Subscription[]
+  accounts           Account[]
+  createdAt          DateTime       @default(now())
+}
+
+model Subscription {
+  id                 String             @id @default(cuid())
+  accountId          String
+  planId             String
+  status             SubscriptionStatus
+  seatCount          Int
+  usageLimit         Int
+  cancelAtPeriodEnd  Boolean            @default(false)
+  currentPeriodStart DateTime
+  currentPeriodEnd   DateTime
+  canceledAt         DateTime?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+  account            Account            @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  plan               BillingPlan        @relation(fields: [planId], references: [id])
+}
+
+model UsageRecord {
+  id          String   @id @default(cuid())
+  accountId   String
+  recordedAt  DateTime
+  units       Int
+  description String
+  account     Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+}
+
+model Invoice {
+  id             String        @id @default(cuid())
+  accountId      String
+  subscriptionId String?
+  status         InvoiceStatus
+  periodStart    DateTime
+  periodEnd      DateTime
+  subtotalCents  Int
+  discountCents  Int
+  totalCents     Int
+  dueDate        DateTime
+  issuedAt       DateTime?
+  paidAt         DateTime?
+  account        Account       @relation(fields: [accountId], references: [id], onDelete: Cascade)
+}
+
+model Discount {
+  id            String   @id @default(cuid())
+  accountId     String
+  code          String
+  percentageOff Int
+  active        Boolean  @default(true)
+  account       Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+}
+
+model EmployeeProfile {
+  id                String                 @id @default(cuid())
+  userId            String                 @unique
+  managerName       String
+  department        String
+  title             String
+  startDate         DateTime
+  /// ⚠️ SENIOR NOTE: stage is its own field instead of being inferred from the
+  /// latest task because operational UIs often need an explicit lifecycle marker.
+  stage             OnboardingStage
+  equipmentRequests EquipmentRequest[]
+  onboardingTasks   OnboardingTask[]
+  user              User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt         DateTime               @default(now())
+  updatedAt         DateTime               @updatedAt
+}
+
+model OnboardingTask {
+  id                String          @id @default(cuid())
+  employeeProfileId String
+  title             String
+  ownerRole         AppRole
+  dueDate           DateTime
+  status            TaskStatus
+  requiredForStage  OnboardingStage
+  completedAt       DateTime?
+  employeeProfile   EmployeeProfile @relation(fields: [employeeProfileId], references: [id], onDelete: Cascade)
+}
+
+model EquipmentRequest {
+  id                String                 @id @default(cuid())
+  employeeProfileId String
+  itemName          String
+  justification     String
+  status            EquipmentRequestStatus
+  fulfilledAt       DateTime?
+  employeeProfile   EmployeeProfile        @relation(fields: [employeeProfileId], references: [id], onDelete: Cascade)
+}
+
+model BackgroundJob {
+  id          String    @id @default(cuid())
+  type        JobType
+  status      JobStatus
+  payloadJson String
+  availableAt DateTime
+  attempts    Int       @default(0)
+  lastError   String?
+  finishedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+}
+
+model AuditLog {
+  id          String   @id @default(cuid())
+  actorUserId String?
+  action      String
+  entityType  String
+  entityId    String
+  summary     String
+  createdAt   DateTime @default(now())
+  actor       User?    @relation("AuditActor", fields: [actorUserId], references: [id], onDelete: SetNull)
+}
