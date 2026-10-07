@@ -149,3 +149,48 @@ Reviewer focus:
 - `src/hooks/useJobs.ts`: verify mutations invalidate the correct query key.
 - `src/components/billing/BillingWorkspace.tsx`: verify UI stays presentational and does not absorb business logic.
 What a stronger reviewer would flag: Letting job execution happen only from the UI with no internal route or persisted job state.
+
+## Stage 7 — Post-hoc code review (2026-10)
+
+This stage was not part of the original build. It records what happened when each slice's "Reviewer focus" list was actually checked against the finished code, line by line. Scratch-check IDs (K1–K15) refer to the dependency-free checks described in `docs/learning/testing-rationale.md`.
+
+### Decision 4 revisited — "retryability, observability, and operator control"
+The persisted-job choice delivers observability (jobs are rows you can list) and operator control (a run button and a secret-protected route). It does not deliver retryability: `FAILED` jobs are never re-selected and `availableAt` is never moved (`src/repositories/jobRepository.ts:25-36`, `:60-68`; K13). The "Senior" line in that decision — "thinks about idempotency and outbox patterns once the job volume grows" — applies already at volume two: two overlapping runs double-execute (K12).
+
+### Slice 1 review — data model
+- Verified: TypeScript literals in `src/types/domain.ts:10-37` match the Prisma enums value-for-value (checked by reading both files), so the enum-drift concern is not present today.
+- Missed: several modelled concepts have no code at all — `UsageRecord`, `Discount`, `EquipmentRequest` transitions, `AccountState` transitions, `OnboardingStage.BLOCKED` (details in `docs/architecture/domain-model.md`).
+- Missed: `Invoice.subscriptionId` has no relation (`prisma/schema.prisma:163`).
+- Missed: there is no `prisma/migrations/` directory, and `prisma/seed.ts` is not re-runnable (it `create`s the account and profile at lines 66 and 97).
+
+### Slice 2 review — auth, permissions, validation
+- Verified: expired sessions are rejected in the query itself (`src/repositories/authRepository.ts:49-51`); the actor is loaded from durable state on every request.
+- Verified: the cancellation-reason refinement works as a validator (`src/lib/validation/billingSchemas.ts:24-33`).
+- Missed: logout does not delete the session row (`src/app/api/auth/session/route.ts:41-48`).
+- Missed: the validated cancellation reason is never stored, so the refinement protects an audit artifact that does not exist.
+- Missed: the `authLogin` permission is defined but never checked.
+
+### Slice 3 review — billing
+- Verified: transition validation happens before persistence (`src/services/billingService.ts:47` then `:49`); audit logging happens after the write (`:55-61`).
+- Missed: the three writes are not atomic, and the update is unconditional, so concurrent status changes both succeed against the same "from" state.
+- Missed: `cancelAtPeriodEnd` is reset to `false` on every status change that omits it (`src/repositories/billingRepository.ts:60`).
+- Missed: invoice creation accepts `discountCents > subtotalCents` (negative total, K14) and any initial status, including `PAID` with no `paidAt`.
+
+### Slice 4 review — onboarding
+- Verified: employee reads are scoped by `userId` (K9); employee task updates check record ownership, not just role (K8).
+- Verified only partly: "stage advancement only happens when required tasks are complete" is true, but advancement can also *fail* to happen when it should — four of six completion orders strand the profile in `ORIENTATION` (K5, K15).
+- Missed: `ownerRole` is never enforced (K6, K7) — the stronger-reviewer flag for this slice ("an `EMPLOYEE` role check that forgets per-record ownership") has a sibling the slice did not name: a role check that forgets *per-task role ownership*.
+- Missed: every new hire receives the same temporary password (`src/services/onboardingService.ts:32`).
+
+### Slice 5 review — jobs and UI
+- Verified: both authorization paths (actor and secret) behave as intended, including when `JOB_RUN_SECRET` is unset (K11). `useRunJobs()` invalidates `["background-jobs"]`, the same key `useJobs()` uses (`src/hooks/useJobs.ts:41`, `:52`).
+- Verified: `BillingWorkspace` stays presentational.
+- Missed: the components replace any failed query with mock data, so the UI cannot show auth or server errors; the run button is never disabled, which makes the double-execution race easy to hit from the UI.
+
+### What I would change first, in order
+1. Make `markRunning()` a conditional claim and skip jobs whose claim count is 0; add a retry rule for `FAILED` jobs with `attempts < N` and a reset for stale `RUNNING` rows.
+2. Enforce `ownerRole` in `completeTask()`, and make stage derivation loop until stable.
+3. Delete the `Session` row on logout.
+4. Replace the constant temporary password with a per-user random token delivered by the welcome-email job.
+5. Wrap each multi-write service method in `prisma.$transaction`, and map Prisma `P2002`/`P2003`/`P2025` to 409/400/404 in `fail()`.
+6. Add the missing cross-field invoice rules and persist the cancellation reason.
